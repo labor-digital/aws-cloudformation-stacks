@@ -46,33 +46,45 @@
       "MinValue": 1,
       "MaxValue": 10,
       "Description": "Lowest severity that isolates an EC2 instance, once GuardDutyResponseAction is quarantine. Must be at or above NotifyMinSeverity to be reachable."
+    },
+    "EbsMalwareProtection": {
+      "Type": "String",
+      "Default": "on",
+      "AllowedValues": [
+        "off",
+        "on"
+      ],
+      "Description": "GuardDuty Malware Protection for EC2. Takes a snapshot of an instance's EBS volumes and scans it - triggered by a finding, not on a schedule and not on upload, so it is a forensic tool rather than a virus scanner. Billed per GB scanned, and a scan only happens after a finding, so the bill follows the findings.\n\nIt never covers EFS, which is where files from outside actually land; that gap needs a different answer and is an open decision in TASKS.md. Turning this on does not close it.\n\nREQUIRES a manual follow-up that CloudFormation cannot express: set EbsSnapshotPreservation to RETENTION_WITH_FINDING via update-malware-scan-settings, otherwise the snapshot is discarded right after the scan and a finding leaves nothing to examine. See the note on GuardDutyDetector."
+    },
+    "RuntimeMonitoring": {
+      "Type": "String",
+      "Default": "off",
+      "AllowedValues": [
+        "off",
+        "on"
+      ],
+      "Description": "The only feature that records what happens inside a container. Everything else here sees the network or the API, never the process. Off until someone has weighed the agent and the cost against what it would have shown in an actual incident - open item in TASKS.md."
+    },
+    "RdsLoginEvents": {
+      "Type": "String",
+      "Default": "on",
+      "AllowedValues": [
+        "off",
+        "on"
+      ],
+      "Description": "Anomalous login behaviour against the Aurora cluster. AWS enables this by default for new detectors, so it has been running since day one without anyone choosing it. Default 'on' here keeps the current behaviour - the point of listing it is that the state is now visible in the repository and a changed AWS default shows up in the next change set."
     }
   },
   "Resources": {
     "GuardDutyDetector": {
       "Type": "AWS::GuardDuty::Detector",
       "Metadata": {
-        "Note": "The one-detector-per-account-per-region limit is why this resource cannot live in ecscluster-vpc-rds-asg: creating the second cluster in a region would fail, and deleting either cluster would disable detection for the other. Before deploying, check with 'aws guardduty list-detectors' - if one already exists, creation fails. S3Logs, Kubernetes audit logs and EBS malware protection are all disabled; CLOUD_TRAIL, DNS_LOGS and FLOW_LOGS are on by default and must be verified after deployment. Enabling EBS_MALWARE_PROTECTION and evaluating RUNTIME_MONITORING are open items in TASKS.md."
+        "Note": "The one-detector-per-account-per-region limit is why this resource cannot live in ecscluster-vpc-rds-asg: creating the second cluster in a region would fail, and deleting either cluster would disable detection for the other. Before deploying, check with 'aws guardduty list-detectors' - if one already exists, creation fails. All nine optional features are listed explicitly, so the state is readable here instead of having to be asked of the API, and a changed AWS default appears in the next change set. CLOUD_TRAIL, DNS_LOGS and FLOW_LOGS are deliberately absent: they are foundational, always on, and the write API does not accept them at all.\n\nFeatures replaces the older DataSources block - CloudFormation rejects both together (E3063), so this was an exchange. Six features are fixed at DISABLED because nothing here would use them: no EKS, no Lambda worth watching, S3 data events cost per event, and the two AI features arrived after this stack was designed.\n\nEbsSnapshotPreservation is NOT settable here - it belongs to UpdateMalwareScanSettings and is therefore drift by construction. It decides what happens to the volume snapshot a scan creates: NO_RETENTION discards it either way, RETENTION_WITH_FINDING keeps it when malware was found, which is the difference between knowing that something was there and being able to look at it. It only ever applies to instances that were actually scanned, so it is inert while EBS_MALWARE_PROTECTION is off - and it is no substitute for taking a snapshot by hand before terminating a broken instance, which is a separate habit documented in the README.\n\nAFTER DEPLOYING with EbsMalwareProtection on, run once per region:\n  D=$(aws guardduty list-detectors --region <r> --query 'DetectorIds[0]' --output text)\n  aws guardduty update-malware-scan-settings --region <r> --detector-id \"$D\" \\\n    --ebs-snapshot-preservation RETENTION_WITH_FINDING\nVerify with get-malware-scan-settings. This does not survive a stack rebuild - it belongs in the drift list in TASKS.md, not in anyone's memory."
       },
       "Properties": {
         "Enable": true,
         "FindingPublishingFrequency": {
           "Ref": "FindingPublishingFrequency"
-        },
-        "DataSources": {
-          "S3Logs": {
-            "Enable": false
-          },
-          "Kubernetes": {
-            "AuditLogs": {
-              "Enable": false
-            }
-          },
-          "MalwareProtection": {
-            "ScanEc2InstanceWithFindings": {
-              "EbsVolumes": false
-            }
-          }
         },
         "Tags": [
           {
@@ -90,6 +102,62 @@
           {
             "Key": "Purpose",
             "Value": "LII26-96 Zero-Trust Egress Monitoring"
+          }
+        ],
+        "Features": [
+          {
+            "Name": "EBS_MALWARE_PROTECTION",
+            "Status": {
+              "Fn::If": [
+                "EbsMalwareOn",
+                "ENABLED",
+                "DISABLED"
+              ]
+            }
+          },
+          {
+            "Name": "RUNTIME_MONITORING",
+            "Status": {
+              "Fn::If": [
+                "RuntimeMonitoringOn",
+                "ENABLED",
+                "DISABLED"
+              ]
+            }
+          },
+          {
+            "Name": "RDS_LOGIN_EVENTS",
+            "Status": {
+              "Fn::If": [
+                "RdsLoginEventsOn",
+                "ENABLED",
+                "DISABLED"
+              ]
+            }
+          },
+          {
+            "Name": "S3_DATA_EVENTS",
+            "Status": "DISABLED"
+          },
+          {
+            "Name": "LAMBDA_NETWORK_LOGS",
+            "Status": "DISABLED"
+          },
+          {
+            "Name": "EKS_AUDIT_LOGS",
+            "Status": "DISABLED"
+          },
+          {
+            "Name": "EKS_RUNTIME_MONITORING",
+            "Status": "DISABLED"
+          },
+          {
+            "Name": "AI_PROTECTION",
+            "Status": "DISABLED"
+          },
+          {
+            "Name": "AI_ANALYST",
+            "Status": "DISABLED"
           }
         ]
       }
@@ -355,7 +423,7 @@
   "Outputs": {
     "TemplateVersion": {
       "Description": "Version of the guardduty template this stack was last updated with. Bump on every template change (see README).",
-      "Value": "1.3.1"
+      "Value": "1.4.0"
     },
     "DetectorId": {
       "Value": {
@@ -439,6 +507,30 @@
           "Ref": "GuardDutyResponseAction"
         },
         "quarantine"
+      ]
+    },
+    "EbsMalwareOn": {
+      "Fn::Equals": [
+        {
+          "Ref": "EbsMalwareProtection"
+        },
+        "on"
+      ]
+    },
+    "RuntimeMonitoringOn": {
+      "Fn::Equals": [
+        {
+          "Ref": "RuntimeMonitoring"
+        },
+        "on"
+      ]
+    },
+    "RdsLoginEventsOn": {
+      "Fn::Equals": [
+        {
+          "Ref": "RdsLoginEvents"
+        },
+        "on"
       ]
     }
   }

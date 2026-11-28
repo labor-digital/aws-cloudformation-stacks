@@ -1,0 +1,192 @@
+{
+  "AWSTemplateFormatVersion": "2010-09-09",
+  "Description": "Forwards the cluster AlertTopic into one Slack channel through an incoming webhook. One stack per region, because SNS topics are regional.",
+  "Metadata": {
+    "AWS::CloudFormation::Interface": {
+      "ParameterGroups": [
+        {
+          "Label": { "default": "Source" },
+          "Parameters": [ "ClusterStackName", "AdditionalSnsTopicArn" ]
+        },
+        {
+          "Label": { "default": "Slack" },
+          "Parameters": [ "WebhookSecretArn" ]
+        },
+        {
+          "Label": { "default": "Operations" },
+          "Parameters": [ "LogRetentionInDays", "DeliveryFailureAlarmAction" ]
+        }
+      ]
+    },
+    "Note": "WHY A LAMBDA AND NOT AWS CHATBOT: Chatbot is the shorter path, but its Slack app asks the workspace for read access to channels and workspace content, because it bundles the run-AWS-commands-from-chat feature. An incoming webhook asks for nothing - it is bound to a single channel and can only post. This stack trades a day of code for a connector that cannot read anything, by construction rather than by configuration.\n\nWHY NOT AN SNS HTTPS SUBSCRIPTION STRAIGHT TO THE WEBHOOK: SNS sends its own envelope and expects the endpoint to confirm the subscription by calling back a URL. Slack answers neither, so the subscription stays PendingConfirmation and nothing is ever delivered.\n\nTHE FUNCTION IS DELIBERATELY NOT IN THE VPC. Outside it, SgEgress and the DNS Firewall do not apply and hooks.slack.com needs no whitelist entry. Inside, both would - and a blocked resolution would silence the channel without any error anywhere."
+  },
+  "Parameters": {
+    "ClusterStackName": {
+      "Description": "Name of the ecscluster-vpc-rds-asg stack whose AlertTopic is forwarded, e.g. labc-eu-c1. Imported through its AlertTopicArn export, so adding or removing this stack touches no alarm.",
+      "Type": "String",
+      "MinLength": 1
+    },
+    "AdditionalSnsTopicArn": {
+      "Description": "Optional second SNS topic in this region to forward as well. Empty - the default - forwards only the cluster topic.",
+      "Type": "String",
+      "Default": ""
+    },
+    "WebhookSecretArn": {
+      "Description": "Arn of a Secrets Manager secret holding the Slack incoming webhook url, either as the bare url or as JSON with a url key. The secret is created by hand and never passed through CloudFormation: a stack parameter is readable to anyone who can call describe-stacks, and whoever holds this url can post into the channel as the app. Rotating it means updating the secret only - no deploy.",
+      "Type": "String",
+      "MinLength": 20
+    },
+    "LogRetentionInDays": {
+      "Description": "How long the function's own log is kept. The default matches the rest of the estate.",
+      "Type": "Number",
+      "Default": 14,
+      "MinValue": 1
+    },
+    "DeliveryFailureAlarmAction": {
+      "Description": "Fires when the function errors, i.e. when messages are not reaching Slack. Threshold is a single error, because the failure mode this guards against is a channel that silently went quiet - a webhook revoked, the app removed, the secret rotated badly. off = not created. dashboard = exists, state and history only. alert = also notifies the cluster AlertTopic. NOTE the limitation of alert: that topic is the one feeding this function, so if Slack delivery is broken the alarm about it will not reach Slack either. It reaches every other subscriber of the topic, which is the point.",
+      "Type": "String",
+      "Default": "alert",
+      "AllowedValues": [ "off", "dashboard", "alert" ]
+    }
+  },
+  "Conditions": {
+    "HasAdditionalTopic": {
+      "Fn::Not": [ { "Fn::Equals": [ { "Ref": "AdditionalSnsTopicArn" }, "" ] } ]
+    },
+    "FailureAlarmEnabled": {
+      "Fn::Not": [ { "Fn::Equals": [ { "Ref": "DeliveryFailureAlarmAction" }, "off" ] } ]
+    },
+    "FailureAlarmAlerts": {
+      "Fn::Equals": [ { "Ref": "DeliveryFailureAlarmAction" }, "alert" ]
+    }
+  },
+  "Resources": {
+    "NotifierLogGroup": {
+      "Type": "AWS::Logs::LogGroup",
+      "Properties": {
+        "LogGroupName": { "Fn::Sub": "/aws/lambda/${AWS::StackName}-notifier" },
+        "RetentionInDays": { "Ref": "LogRetentionInDays" }
+      }
+    },
+    "NotifierRole": {
+      "Type": "AWS::IAM::Role",
+      "Properties": {
+        "RoleName": { "Fn::Sub": "${AWS::StackName}-notifier" },
+        "AssumeRolePolicyDocument": {
+          "Version": "2012-10-17",
+          "Statement": [ {
+            "Effect": "Allow",
+            "Principal": { "Service": "lambda.amazonaws.com" },
+            "Action": "sts:AssumeRole"
+          } ]
+        },
+        "Policies": [ {
+          "PolicyName": "NotifierPolicy",
+          "PolicyDocument": {
+            "Version": "2012-10-17",
+            "Statement": [
+              {
+                "Effect": "Allow",
+                "Action": [ "logs:CreateLogStream", "logs:PutLogEvents" ],
+                "Resource": { "Fn::GetAtt": [ "NotifierLogGroup", "Arn" ] }
+              },
+              {
+                "Effect": "Allow",
+                "Action": "secretsmanager:GetSecretValue",
+                "Resource": { "Ref": "WebhookSecretArn" }
+              }
+            ]
+          }
+        } ]
+      }
+    },
+    "NotifierFunction": {
+      "Type": "AWS::Lambda::Function",
+      "DependsOn": [ "NotifierLogGroup" ],
+      "Metadata": {
+        "Note": "DependsOn the log group is deliberate and is NOT one of the redundant W3005 entries: the function does not reference the group, so without it CloudFormation may delete the group while the function is still writing. Lambda then recreates /aws/lambda/<name>, the new group belongs to no stack, survives the rollback, and the next CREATE fails with 'already exists'. Seen on 2026-10-20 with lab-fac-app-p and fixed the same way in ecsservice 1.7.1.\n\nThe webhook url is read from Secrets Manager on the first invocation and cached in the execution environment, so a rotation takes effect when the environment is recycled rather than instantly. Force it by publishing a new version or waiting out the idle timeout.\n\nThree message shapes arrive on the topic: CloudWatch alarms, GuardDuty findings from the EventBridge rule, and the instance refresh notifications added in cluster 1.7.20. Anything else is posted as plain text rather than dropped - an unrecognised message is still a message someone wanted to see.\n\nTHE TITLE LEADS WITH THE SITE because that is the first thing anyone wants to know, and the region code is not how people talk about these two places. Site, region and topic name all come from the topic arn, not from the payload: the arn is on every record whatever its shape, and it is the only field that says which notification path a message travelled. That matters here - the account holds a second, orphaned alerts topic from an earlier stack generation, and in Slack nothing else would tell its messages apart from the maintained one. In mail the sender name did that; Slack never sees it, because DisplayName is a mail-only attribute. Attach that topic through AdditionalSnsTopicArn and it stays legible."
+      },
+      "Properties": {
+        "FunctionName": { "Fn::Sub": "${AWS::StackName}-notifier" },
+        "Description": { "Fn::Sub": "Posts ${ClusterStackName} alerts to Slack" },
+        "Runtime": "python3.12",
+        "Handler": "index.handler",
+        "Timeout": 15,
+        "MemorySize": 256,
+        "Role": { "Fn::GetAtt": [ "NotifierRole", "Arn" ] },
+        "Environment": {
+          "Variables": { "SECRET_ARN": { "Ref": "WebhookSecretArn" } }
+        },
+        "Code": { "ZipFile": "import json, os, urllib.parse, urllib.request\nimport boto3\n\nCACHE = {}\nRED, GREEN, AMBER, GREY = \"#d93f3c\", \"#2eb886\", \"#daa038\", \"#9aa0a6\"\n# The name people use for a region when they talk about it. Anything not\n# listed falls back to the region code, so a new region is not a bug.\nSITES = {\"eu-west-3\": \"Paris\", \"eu-central-1\": \"Frankfurt\"}\n\n\ndef webhook():\n    if \"url\" not in CACHE:\n        arn = os.environ[\"SECRET_ARN\"]\n        raw = boto3.client(\"secretsmanager\").get_secret_value(SecretId=arn)[\"SecretString\"]\n        try:\n            raw = json.loads(raw).get(\"url\", raw)\n        except ValueError:\n            pass\n        CACHE[\"url\"] = raw.strip()\n    return CACHE[\"url\"]\n\n\ndef cut(text, n):\n    text = (text or \"\").strip()\n    return text if len(text) <= n else text[: n - 1] + \"\\u2026\"\n\n\ndef source(record):\n    \"\"\"Region and topic name off the topic arn.\n\n    Read from the arn rather than from the payload because every record has\n    one, whatever its shape - and because the topic is the only thing that\n    says which notification path a message travelled. Two topics can carry\n    the same alarm name.\n    \"\"\"\n    parts = record.get(\"Sns\", {}).get(\"TopicArn\", \"\").split(\":\")\n    if len(parts) < 6:\n        return \"\", \"?\", \"?\"\n    return parts[3], SITES.get(parts[3], parts[3]), parts[5]\n\n\ndef alarm(msg, region, site, topic):\n    state = msg.get(\"NewStateValue\", \"?\")\n    name = msg.get(\"AlarmName\", \"?\")\n    color = {\"ALARM\": RED, \"OK\": GREEN}.get(state, AMBER)\n    fields = [\n        {\"title\": \"Status\", \"value\": state, \"short\": True},\n        {\"title\": \"Topic\", \"value\": topic, \"short\": True},\n        {\"title\": \"Reason\", \"value\": cut(msg.get(\"NewStateReason\"), 600), \"short\": False},\n    ]\n    hint = cut(msg.get(\"AlarmDescription\"), 300)\n    if hint:\n        fields.append({\"title\": \"Description\", \"value\": hint, \"short\": False})\n    link = \"https://%s.console.aws.amazon.com/cloudwatch/home?region=%s#alarmsV2:alarm/%s\" % (\n        region, region, urllib.parse.quote(name, safe=\"\")\n    )\n    return \"%s \\u00b7 %s  %s\" % (site, state, name), color, fields, link\n\n\ndef finding(msg, region, site, topic):\n    detail = msg[\"detail\"]\n    sev = detail.get(\"severity\", 0)\n    color = RED if sev >= 7 else AMBER if sev >= 4 else GREY\n    fields = [\n        {\"title\": \"Topic\", \"value\": topic, \"short\": True},\n        {\"title\": \"Description\", \"value\": cut(detail.get(\"description\"), 600), \"short\": False},\n    ]\n    link = \"https://%s.console.aws.amazon.com/guardduty/home?region=%s#/findings\" % (region, region)\n    if detail.get(\"id\"):\n        link += \"?macros=current&fId=\" + urllib.parse.quote(detail[\"id\"], safe=\"\")\n    title = \"%s \\u00b7 GuardDuty %.1f  %s\" % (site, sev, detail.get(\"type\", \"?\"))\n    return title, color, fields, link\n\n\ndef post(title, color, fields, link):\n    attachment = {\"color\": color, \"fallback\": title, \"title\": title, \"fields\": fields}\n    if link:\n        attachment[\"title_link\"] = link\n    body = json.dumps({\"attachments\": [attachment]}).encode()\n    req = urllib.request.Request(\n        webhook(), data=body, headers={\"Content-Type\": \"application/json\"}\n    )\n    with urllib.request.urlopen(req, timeout=10) as resp:\n        if resp.status != 200:\n            raise RuntimeError(\"slack %s\" % resp.status)\n\n\ndef handler(event, context):\n    for record in event.get(\"Records\", []):\n        sns = record.get(\"Sns\", {})\n        region, site, topic = source(record)\n        raw = sns.get(\"Message\", \"\")\n        try:\n            msg = json.loads(raw)\n        except ValueError:\n            msg = None\n        if isinstance(msg, dict) and \"NewStateValue\" in msg:\n            title, color, fields, link = alarm(msg, region, site, topic)\n        elif isinstance(msg, dict) and isinstance(msg.get(\"detail\"), dict) and \"severity\" in msg[\"detail\"]:\n            title, color, fields, link = finding(msg, region, site, topic)\n        else:\n            title = \"%s \\u00b7 %s\" % (site, sns.get(\"Subject\") or \"AWS\")\n            color = GREY\n            link = \"\"\n            fields = [\n                {\"title\": \"Topic\", \"value\": topic, \"short\": True},\n                {\"title\": \"Message\", \"value\": cut(raw, 900), \"short\": False},\n            ]\n        post(title, color, fields, link)\n" }
+      }
+    },
+    "SnsInvokePermission": {
+      "Type": "AWS::Lambda::Permission",
+      "Properties": {
+        "Action": "lambda:InvokeFunction",
+        "FunctionName": { "Fn::GetAtt": [ "NotifierFunction", "Arn" ] },
+        "Principal": "sns.amazonaws.com",
+        "SourceArn": { "Fn::ImportValue": { "Fn::Sub": "${ClusterStackName}-AlertTopicArn" } }
+      }
+    },
+    "AlertTopicSubscription": {
+      "Type": "AWS::SNS::Subscription",
+      "Properties": {
+        "Protocol": "lambda",
+        "TopicArn": { "Fn::ImportValue": { "Fn::Sub": "${ClusterStackName}-AlertTopicArn" } },
+        "Endpoint": { "Fn::GetAtt": [ "NotifierFunction", "Arn" ] }
+      }
+    },
+    "AdditionalInvokePermission": {
+      "Type": "AWS::Lambda::Permission",
+      "Condition": "HasAdditionalTopic",
+      "Properties": {
+        "Action": "lambda:InvokeFunction",
+        "FunctionName": { "Fn::GetAtt": [ "NotifierFunction", "Arn" ] },
+        "Principal": "sns.amazonaws.com",
+        "SourceArn": { "Ref": "AdditionalSnsTopicArn" }
+      }
+    },
+    "AdditionalTopicSubscription": {
+      "Type": "AWS::SNS::Subscription",
+      "Condition": "HasAdditionalTopic",
+      "Properties": {
+        "Protocol": "lambda",
+        "TopicArn": { "Ref": "AdditionalSnsTopicArn" },
+        "Endpoint": { "Fn::GetAtt": [ "NotifierFunction", "Arn" ] }
+      }
+    },
+    "DeliveryFailureAlarm": {
+      "Type": "AWS::CloudWatch::Alarm",
+      "Condition": "FailureAlarmEnabled",
+      "Properties": {
+        "AlarmName": { "Fn::Sub": "${AWS::StackName}-slack-delivery" },
+        "AlarmDescription": "The Slack notifier function errored, so at least one alert did not reach the channel. SNS retries an asynchronous invocation twice and then drops it, which means a message counted here is a message nobody saw in Slack. Usual causes: the webhook was revoked in Slack, the app was removed from the channel, or the secret holds something that is no longer a url.",
+        "ActionsEnabled": { "Fn::If": [ "FailureAlarmAlerts", true, false ] },
+        "AlarmActions": [ { "Fn::ImportValue": { "Fn::Sub": "${ClusterStackName}-AlertTopicArn" } } ],
+        "Namespace": "AWS/Lambda",
+        "MetricName": "Errors",
+        "Dimensions": [ {
+          "Name": "FunctionName",
+          "Value": { "Ref": "NotifierFunction" }
+        } ],
+        "Statistic": "Sum",
+        "Period": 300,
+        "EvaluationPeriods": 1,
+        "Threshold": 0,
+        "ComparisonOperator": "GreaterThanThreshold",
+        "TreatMissingData": "notBreaching"
+      }
+    }
+  },
+  "Outputs": {
+    "NotifierFunctionArn": {
+      "Description": "Arn of the function that posts to Slack.",
+      "Value": { "Fn::GetAtt": [ "NotifierFunction", "Arn" ] }
+    },
+    "TemplateVersion": {
+      "Description": "Version of the slack-webhook template this stack was last updated with. Bump on every template change (see README).",
+      "Value": "1.1.0"
+    }
+  }
+}
